@@ -1,0 +1,6 @@
+{
+  "name": "OrbitBox",
+  "description": "Capture any physical object in 360 degrees within an enclosed bounding box, generate a scannable QR code, and inspect its 3D structure in real-time AR on any surface.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

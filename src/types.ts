@@ -40,6 +40,8 @@ export interface GeminiShapeAnalysis {
   /** 8 normalized radial points from bottom (y=0) to top (y=1) for lathe silhouettes */
   latheRadii: number[];
   hasHandle: boolean;
+  bgHex?: string;
+  tightBounds?: [number, number, number, number];
 }
 
 export interface RecipientReview {
@@ -66,6 +68,8 @@ export interface CapturedObjectSummary {
   boxAspect: BoundingBoxAspect;
   maskSensitivity?: number;
   bgFrameUrl?: string;
+  bgHex?: string;
+  tightBounds?: [number, number, number, number];
   createdAt: string;
   isDemo?: boolean;
   reviews: RecipientReview[];

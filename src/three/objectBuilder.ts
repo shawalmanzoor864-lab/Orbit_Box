@@ -244,8 +244,10 @@ export async function buildCapturedObject3D(
   // Attempt exact 3D Visual Hull reconstruction from captured multi-angle frames
   if (frames.length >= 4 && !options.forceParametric) {
     const hull = await buildExactVisualHullGeometry(frames, {
-      sensitivity: options.overrideSensitivity ?? obj.maskSensitivity ?? 0.48,
+      sensitivity: options.overrideSensitivity ?? obj.maskSensitivity ?? 0.45,
       bgFrameUrl: obj.bgFrameUrl,
+      bgHex: obj.bgHex,
+      tightBounds: obj.tightBounds,
       gridRes: 44,
       targetMaxSpan: 1.4,
     });

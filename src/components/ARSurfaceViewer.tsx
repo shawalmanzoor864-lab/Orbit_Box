@@ -38,6 +38,8 @@ export const ARSurfaceViewer: React.FC<ARSurfaceViewerProps> = ({
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const mountRef = useRef<HTMLDivElement | null>(null);
+  const overlayRootRef = useRef<HTMLDivElement | null>(null);
+  const startStandardLoopRef = useRef<(() => void) | null>(null);
 
   const handlesRef = useRef<BuiltObjectHandles | null>(null);
   const reticleRef = useRef<THREE.Group | null>(null);
@@ -452,48 +454,46 @@ export const ARSurfaceViewer: React.FC<ARSurfaceViewerProps> = ({
     }
 
     const animate = () => {
-      if (disposed) return;
+      if (disposed || renderer.xr.isPresenting) return;
       const delta = Math.min(0.05, clock.getDelta());
 
-      if (!renderer.xr.isPresenting) {
-        smoothOrbitYawRef.current = THREE.MathUtils.damp(
-          smoothOrbitYawRef.current,
-          targetOrbitYawRef.current,
-          8,
-          delta
-        );
-        smoothOrbitPitchRef.current = THREE.MathUtils.damp(
-          smoothOrbitPitchRef.current,
-          targetOrbitPitchRef.current,
-          8,
-          delta
-        );
-        smoothDistRef.current = THREE.MathUtils.damp(
-          smoothDistRef.current,
-          targetDistRef.current,
-          8,
-          delta
-        );
+      smoothOrbitYawRef.current = THREE.MathUtils.damp(
+        smoothOrbitYawRef.current,
+        targetOrbitYawRef.current,
+        8,
+        delta
+      );
+      smoothOrbitPitchRef.current = THREE.MathUtils.damp(
+        smoothOrbitPitchRef.current,
+        targetOrbitPitchRef.current,
+        8,
+        delta
+      );
+      smoothDistRef.current = THREE.MathUtils.damp(
+        smoothDistRef.current,
+        targetDistRef.current,
+        8,
+        delta
+      );
 
-        const targetY = handlesRef.current ? handlesRef.current.localSize.y * 0.42 : 0.45;
-        const r = smoothDistRef.current;
-        const pitch = smoothOrbitPitchRef.current;
-        const yaw = smoothOrbitYawRef.current;
+      const targetY = handlesRef.current ? handlesRef.current.localSize.y * 0.42 : 0.45;
+      const r = smoothDistRef.current;
+      const pitch = smoothOrbitPitchRef.current;
+      const yaw = smoothOrbitYawRef.current;
 
-        camera.position.set(
-          anchorPosRef.current.x + Math.sin(yaw) * Math.cos(pitch) * r,
-          Math.sin(pitch) * r + targetY * 0.35,
-          anchorPosRef.current.z + Math.cos(yaw) * Math.cos(pitch) * r
-        );
-        camera.lookAt(
-          anchorPosRef.current.x,
-          targetY,
-          anchorPosRef.current.z
-        );
+      camera.position.set(
+        anchorPosRef.current.x + Math.sin(yaw) * Math.cos(pitch) * r,
+        Math.sin(pitch) * r + targetY * 0.35,
+        anchorPosRef.current.z + Math.cos(yaw) * Math.cos(pitch) * r
+      );
+      camera.lookAt(
+        anchorPosRef.current.x,
+        targetY,
+        anchorPosRef.current.z
+      );
 
-        if (!placedRef.current && reticleRef.current) {
-          outerRing.rotation.z += delta * 0.6;
-        }
+      if (!placedRef.current && reticleRef.current) {
+        outerRing.rotation.z += delta * 0.6;
       }
 
       renderer.render(scene, camera);
@@ -504,14 +504,23 @@ export const ARSurfaceViewer: React.FC<ARSurfaceViewerProps> = ({
       }
     };
 
-    if (isSoftwareGl) {
-      afterDraw(animate);
-    } else {
-      frameId = requestAnimationFrame(animate);
-    }
+    const startStandardLoop = () => {
+      if (disposed || renderer.xr.isPresenting) return;
+      cancelAnimationFrame(frameId);
+      clearTimeout(frameId);
+      if (isSoftwareGl) {
+        afterDraw(animate);
+      } else {
+        frameId = requestAnimationFrame(animate);
+      }
+    };
+    startStandardLoopRef.current = startStandardLoop;
+    startStandardLoop();
 
     return () => {
       disposed = true;
+      startStandardLoopRef.current = null;
+      renderer.setAnimationLoop(null);
       cancelAnimationFrame(frameId);
       clearTimeout(frameId);
       ro.disconnect();
@@ -562,30 +571,117 @@ export const ARSurfaceViewer: React.FC<ARSurfaceViewerProps> = ({
 
   const handleStartWebXR = async () => {
     const renderer = rendererRef.current;
+    const scene = sceneRef.current;
+    const camera = cameraRef.current;
     const navXr = navigator as Navigator & {
       xr?: {
         requestSession: (mode: string, init?: unknown) => Promise<XRSession>;
       };
     };
-    if (!renderer || !navXr.xr) return;
-    try {
-      const session = await navXr.xr.requestSession('immersive-ar', {
-        requiredFeatures: ['local-floor'],
-        optionalFeatures: ['hit-test', 'dom-overlay'],
+    if (!renderer || !scene || !camera || !navXr.xr) return;
+
+    const overlayEl = overlayRootRef.current;
+    const configs: Record<string, unknown>[] = [];
+    if (overlayEl) {
+      configs.push({
+        optionalFeatures: ['hit-test', 'local-floor', 'dom-overlay'],
+        domOverlay: { root: overlayEl },
       });
+    }
+    configs.push({ optionalFeatures: ['hit-test', 'local'] });
+    configs.push({});
+
+    let session: XRSession | null = null;
+    for (const cfg of configs) {
+      try {
+        session = await navXr.xr.requestSession('immersive-ar', cfg);
+        break;
+      } catch {
+        // Try next looser WebXR configuration
+      }
+    }
+
+    if (!session) {
+      setWebXrSupported(false);
+      setCameraStatusMsg('Using Live Camera 360° Surface AR on this device.');
+      window.setTimeout(() => setCameraStatusMsg(null), 3200);
+      return;
+    }
+
+    try {
       setWebXrActive(true);
+      setCameraStatusMsg(null);
+      renderer.xr.setReferenceSpaceType('local');
       await renderer.xr.setSession(session);
+
+      let hitTestSource: XRHitTestSource | null = null;
+      let hitTestReady = false;
+      try {
+        const viewerSpace = await session.requestReferenceSpace('viewer');
+        if (session.requestHitTestSource) {
+          hitTestSource = (await session.requestHitTestSource({ space: viewerSpace })) ?? null;
+        }
+      } catch {
+        hitTestSource = null;
+      }
+
       if (handlesRef.current) {
-        handlesRef.current.root.position.set(0, 0, -0.8);
+        handlesRef.current.root.position.set(0, -0.35, -0.9);
         handlesRef.current.root.visible = true;
         placedRef.current = true;
         setPlaced(true);
       }
-      session.addEventListener('end', () => setWebXrActive(false));
-    } catch (err) {
-      setCameraStatusMsg(
-        err instanceof Error ? err.message : 'WebXR session unavailable on this device.'
-      );
+
+      const onSelect = () => {
+        if (!handlesRef.current) return;
+        if (reticleRef.current && hitTestReady) {
+          handlesRef.current.root.position.copy(reticleRef.current.position);
+        }
+        handlesRef.current.root.visible = true;
+        placedRef.current = true;
+        setPlaced(true);
+      };
+      session.addEventListener('select', onSelect);
+
+      session.addEventListener('end', () => {
+        if (hitTestSource) {
+          try {
+            hitTestSource.cancel();
+          } catch {
+            // Ignore
+          }
+          hitTestSource = null;
+        }
+        renderer.setAnimationLoop(null);
+        setWebXrActive(false);
+        startStandardLoopRef.current?.();
+      });
+
+      const xrMatrix = new THREE.Matrix4();
+      renderer.setAnimationLoop((_time, xrFrame) => {
+        if (xrFrame && hitTestSource) {
+          const refSpace = renderer.xr.getReferenceSpace();
+          if (refSpace) {
+            const results = xrFrame.getHitTestResults(hitTestSource);
+            if (results.length > 0) {
+              const pose = results[0].getPose(refSpace);
+              if (pose && reticleRef.current) {
+                hitTestReady = true;
+                xrMatrix.fromArray(pose.transform.matrix);
+                reticleRef.current.position.setFromMatrixPosition(xrMatrix);
+              }
+            }
+          }
+        }
+        renderer.render(scene, camera);
+      });
+    } catch {
+      setWebXrActive(false);
+      setWebXrSupported(false);
+      renderer.setAnimationLoop(null);
+      startStandardLoopRef.current?.();
+      setCameraStatusMsg('Using Live Camera 360° Surface AR on this device.');
+      window.setTimeout(() => setCameraStatusMsg(null), 3200);
     }
   };
 
@@ -621,7 +717,10 @@ export const ARSurfaceViewer: React.FC<ARSurfaceViewerProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 bg-[#0F1114] text-white overflow-hidden select-none">
+    <div
+      ref={overlayRootRef}
+      className="fixed inset-0 z-50 bg-[#0F1114] text-white overflow-hidden select-none"
+    >
       {/* Live Camera Background Layer */}
       <video
         ref={videoRef}
@@ -646,42 +745,42 @@ export const ARSurfaceViewer: React.FC<ARSurfaceViewerProps> = ({
       {/* Transparent WebGL Three.js AR Canvas */}
       <div ref={mountRef} className="absolute inset-0 w-full h-full" />
 
-      {/* Top Compact Bar (within 15% height cap) */}
-      <div className="absolute top-0 left-0 right-0 z-20 p-3 sm:p-4 flex items-center justify-between gap-3 pointer-events-none">
+      {/* Top Compact Bar (single-line, within 15% height cap) */}
+      <div className="absolute top-0 left-0 right-0 z-20 p-2.5 sm:p-4 flex items-center justify-between gap-2 pointer-events-none">
         <button
           type="button"
           onClick={onExit}
-          className="pointer-events-auto min-h-[44px] px-3.5 py-2 bg-[#111315]/88 border border-white/15 rounded-xl text-xs font-medium text-white inline-flex items-center gap-1.5 hover:bg-[#111315]"
+          className="pointer-events-auto min-h-[44px] px-3 py-2 bg-[#111315]/88 border border-white/15 rounded-xl text-xs font-medium text-white inline-flex items-center gap-1.5 hover:bg-[#111315] whitespace-nowrap shrink-0"
         >
-          <ArrowLeft className="w-4 h-4" />
-          Exit AR
+          <ArrowLeft className="w-4 h-4 shrink-0" />
+          Exit
         </button>
 
-        <div className="pointer-events-auto bg-[#111315]/88 border border-white/15 rounded-xl px-3.5 py-2 text-center max-w-[52vw] truncate">
+        <div className="pointer-events-auto flex-1 min-w-0 max-w-[220px] sm:max-w-xs bg-[#111315]/88 border border-white/15 rounded-xl px-3 py-1.5 text-center">
           <div className="text-xs font-medium truncate">{object.title}</div>
-          <div className="font-mono text-[10px] text-white/70 tabular-nums">
+          <div className="font-mono text-[10px] text-white/70 tabular-nums truncate">
             {object.dimensionsCm.width} × {object.dimensionsCm.height} × {object.dimensionsCm.depth} cm
           </div>
         </div>
 
-        <div className="pointer-events-auto flex items-center gap-2">
+        <div className="pointer-events-auto flex items-center gap-1.5 shrink-0">
           {needsIosMotionBtn && (
             <button
               type="button"
               onClick={enableIosMotion}
-              className="min-h-[44px] px-3 py-2 bg-[#E04F26] text-white rounded-xl text-xs font-medium inline-flex items-center gap-1.5"
+              className="min-h-[44px] px-2.5 py-2 bg-[#E04F26] text-white rounded-xl text-xs font-medium inline-flex items-center gap-1 whitespace-nowrap shrink-0"
             >
-              <Compass className="w-4 h-4" />
-              360° Motion
+              <Compass className="w-4 h-4 shrink-0" />
+              360°
             </button>
           )}
           <button
             type="button"
             onClick={() => setStudioSurfaceFallback((v) => !v)}
             title="Toggle Live Camera vs Studio Surface"
-            className="min-h-[44px] min-w-[44px] px-3 py-2 bg-[#111315]/88 border border-white/15 rounded-xl text-xs font-medium inline-flex items-center gap-1.5"
+            className="min-h-[44px] min-w-[44px] px-2.5 py-2 bg-[#111315]/88 border border-white/15 rounded-xl text-xs font-medium inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0"
           >
-            <Camera className="w-4 h-4" />
+            <Camera className="w-4 h-4 shrink-0" />
             <span className="hidden sm:inline">
               {studioSurfaceFallback ? 'Live Cam' : 'Studio'}
             </span>

@@ -26,17 +26,48 @@ function rgbToYCbCr(r: number, g: number, b: number): [number, number, number] {
   return [y, cb, cr];
 }
 
+function hexToYCbCr(hex: string): [number, number, number] | null {
+  const m = /^#([0-9A-Fa-f]{2})([0-9A-Fa-f]{2})([0-9A-Fa-f]{2})$/.exec(hex);
+  if (!m) return null;
+  return rgbToYCbCr(parseInt(m[1], 16), parseInt(m[2], 16), parseInt(m[3], 16));
+}
+
+function buildPrototypes(samples: [number, number, number][], maxCount: number): [number, number, number][] {
+  if (samples.length === 0) return [];
+  const protos: [number, number, number][] = [samples[0]];
+  while (protos.length < maxCount && protos.length < samples.length) {
+    let best = samples[0];
+    let bestDist = -1;
+    for (let i = 0; i < samples.length; i += 2) {
+      const cand = samples[i];
+      let minD = Infinity;
+      for (let p = 0; p < protos.length; p++) {
+        const pr = protos[p];
+        const d = Math.hypot((cand[0] - pr[0]) * 0.55, (cand[1] - pr[1]) * 1.35, (cand[2] - pr[2]) * 1.35);
+        if (d < minD) minD = d;
+      }
+      if (minD > bestDist) {
+        bestDist = minD;
+        best = cand;
+      }
+    }
+    protos.push(best);
+  }
+  return protos;
+}
+
 /**
- * Segments the foreground object inside a captured bounding-box frame.
- * Uses border background palette modeling + chroma-weighted perceptual distance
- * (reducing cast shadow artifacts) + optional empty background subtraction + hole filling.
+ * Center-vs-Border Likelihood Ratio Foreground Segmentation.
+ * Prevents textured tables or bedsheets from turning the 3D hull into a solid cube.
  */
 function segmentFrameForeground(
   rgba: Uint8ClampedArray,
   w: number,
   h: number,
   sensitivity: number,
-  bgRgba: Uint8ClampedArray | null
+  bgRgba: Uint8ClampedArray | null,
+  bgHex?: string,
+  tightBounds?: [number, number, number, number]
 ): Uint8Array {
   const total = w * h;
   const mask = new Uint8Array(total);
@@ -51,82 +82,122 @@ function segmentFrameForeground(
       mask[i] = dist > thresh ? 1 : 0;
     }
   } else {
-    // Sample outer border ring (8% margin) to build background color clusters
     const borderSamples: [number, number, number][] = [];
-    const marginX = Math.max(4, Math.floor(w * 0.08));
-    const marginY = Math.max(4, Math.floor(h * 0.08));
+    const centerSamples: [number, number, number][] = [];
+
+    const bMinX = tightBounds ? Math.max(0.04, tightBounds[0] * 0.7) : 0.1;
+    const bMinY = tightBounds ? Math.max(0.04, tightBounds[1] * 0.7) : 0.1;
+    const bMaxX = tightBounds ? Math.min(0.96, 1 - (1 - tightBounds[2]) * 0.7) : 0.9;
+    const bMaxY = tightBounds ? Math.min(0.96, 1 - (1 - tightBounds[3]) * 0.7) : 0.9;
+
+    const cMinX = tightBounds ? (tightBounds[0] + tightBounds[2]) * 0.5 - (tightBounds[2] - tightBounds[0]) * 0.25 : 0.34;
+    const cMaxX = tightBounds ? (tightBounds[0] + tightBounds[2]) * 0.5 + (tightBounds[2] - tightBounds[0]) * 0.25 : 0.66;
+    const cMinY = tightBounds ? (tightBounds[1] + tightBounds[3]) * 0.5 - (tightBounds[3] - tightBounds[1]) * 0.25 : 0.32;
+    const cMaxY = tightBounds ? (tightBounds[1] + tightBounds[3]) * 0.5 + (tightBounds[3] - tightBounds[1]) * 0.25 : 0.68;
 
     for (let y = 0; y < h; y += 2) {
+      const ny = y / h;
       for (let x = 0; x < w; x += 2) {
-        if (x < marginX || x >= w - marginX || y < marginY || y >= h - marginY) {
-          const idx = (y * w + x) * 4;
-          borderSamples.push(rgbToYCbCr(rgba[idx], rgba[idx + 1], rgba[idx + 2]));
-        }
-      }
-    }
-
-    // Build 4 representative background prototypes via farthest-point sampling
-    const prototypes: [number, number, number][] = [];
-    if (borderSamples.length > 0) {
-      prototypes.push(borderSamples[0]);
-      while (prototypes.length < 4 && prototypes.length < borderSamples.length) {
-        let bestSample = borderSamples[0];
-        let bestDist = -1;
-        for (let s = 0; s < borderSamples.length; s += 3) {
-          const cand = borderSamples[s];
-          let minD = Infinity;
-          for (const p of prototypes) {
-            const d = Math.hypot(cand[0] - p[0], (cand[1] - p[1]) * 1.3, (cand[2] - p[2]) * 1.3);
-            if (d < minD) minD = d;
-          }
-          if (minD > bestDist) {
-            bestDist = minD;
-            bestSample = cand;
-          }
-        }
-        prototypes.push(bestSample);
-      }
-    }
-
-    // Higher sensitivity => lower threshold => captures more subtle foreground contrast
-    const baseThresh = THREE.MathUtils.lerp(46, 15, sensitivity);
-
-    for (let y = 0; y < h; y++) {
-      for (let x = 0; x < w; x++) {
-        // Hard border guard: outer 3% is guaranteed background so object stays enclosed
-        if (x < 3 || x >= w - 3 || y < 3 || y >= h - 3) {
-          mask[y * w + x] = 0;
-          continue;
-        }
+        const nx = x / w;
         const idx = (y * w + x) * 4;
-        const [py, pcb, pcr] = rgbToYCbCr(rgba[idx], rgba[idx + 1], rgba[idx + 2]);
-
-        let minDist = Infinity;
-        for (let p = 0; p < prototypes.length; p++) {
-          const proto = prototypes[p];
-          // Weight chroma higher than luminance to reject soft tabletop shadows
-          const d = Math.hypot(
-            (py - proto[0]) * 0.42,
-            (pcb - proto[1]) * 1.45,
-            (pcr - proto[2]) * 1.45
-          );
-          if (d < minDist) minDist = d;
+        const ycc = rgbToYCbCr(rgba[idx], rgba[idx + 1], rgba[idx + 2]);
+        if (nx < bMinX || nx > bMaxX || ny < bMinY || ny > bMaxY) {
+          borderSamples.push(ycc);
+        } else if (nx >= cMinX && nx <= cMaxX && ny >= cMinY && ny <= cMaxY) {
+          centerSamples.push(ycc);
         }
-
-        // Mild center prior so peripheral clutter near corners is attenuated
-        const nx = (x / w - 0.5) * 2;
-        const ny = (y / h - 0.5) * 2;
-        const radial = Math.hypot(nx, ny);
-        const radialPenalty = Math.max(0, radial - 0.72) * 28;
-
-        mask[y * w + x] = minDist - radialPenalty > baseThresh ? 1 : 0;
       }
+    }
+
+    const bgProtos = buildPrototypes(borderSamples, 6);
+    const bgHint = bgHex ? hexToYCbCr(bgHex) : null;
+    if (bgHint) bgProtos.unshift(bgHint);
+
+    const fgProtos = buildPrototypes(centerSamples, 5);
+    // Filter out foreground prototypes that are practically identical to background
+    const distinctFgProtos = fgProtos.filter((fg) => {
+      let minBg = Infinity;
+      for (const bg of bgProtos) {
+        const d = Math.hypot((fg[0] - bg[0]) * 0.5, (fg[1] - bg[1]) * 1.4, (fg[2] - bg[2]) * 1.4);
+        if (d < minBg) minBg = d;
+      }
+      return minBg > 10;
+    });
+
+    // Higher sensitivity => more permissive foreground inclusion
+    const baseMarginBias = THREE.MathUtils.lerp(-18, 10, sensitivity);
+    const baseMinBgDist = THREE.MathUtils.lerp(46, 20, sensitivity);
+
+    const runThresholdPass = (extraTighten: number): number => {
+      const marginBias = baseMarginBias - extraTighten;
+      const minBgDistRequired = baseMinBgDist + extraTighten;
+      let fgCount = 0;
+
+      for (let y = 0; y < h; y++) {
+        const ny = y / h;
+        for (let x = 0; x < w; x++) {
+          const nx = x / w;
+
+          // Hard outer frame guard + Gemini tightBounds clamp
+          if (x < 5 || x >= w - 5 || y < 5 || y >= h - 5) {
+            mask[y * w + x] = 0;
+            continue;
+          }
+          if (
+            tightBounds &&
+            (nx < tightBounds[0] - 0.05 ||
+              nx > tightBounds[2] + 0.05 ||
+              ny < tightBounds[1] - 0.05 ||
+              ny > tightBounds[3] + 0.05)
+          ) {
+            mask[y * w + x] = 0;
+            continue;
+          }
+
+          const idx = (y * w + x) * 4;
+          const [py, pcb, pcr] = rgbToYCbCr(rgba[idx], rgba[idx + 1], rgba[idx + 2]);
+
+          let minBg = Infinity;
+          for (let p = 0; p < bgProtos.length; p++) {
+            const b = bgProtos[p];
+            const d = Math.hypot((py - b[0]) * 0.45, (pcb - b[1]) * 1.45, (pcr - b[2]) * 1.45);
+            if (d < minBg) minBg = d;
+          }
+
+          let minFg = Infinity;
+          for (let p = 0; p < distinctFgProtos.length; p++) {
+            const f = distinctFgProtos[p];
+            const d = Math.hypot((py - f[0]) * 0.48, (pcb - f[1]) * 1.35, (pcr - f[2]) * 1.35);
+            if (d < minFg) minFg = d;
+          }
+
+          const radial = Math.hypot((nx - 0.5) * 2, (ny - 0.5) * 2);
+          const radialPenalty = Math.max(0, radial - 0.64) * 34;
+
+          // Likelihood ratio: pixel must be clearly distinct from background AND closer to object
+          const isFg =
+            distinctFgProtos.length > 0
+              ? minBg - radialPenalty > minFg * 1.12 - marginBias && minBg > 16 + extraTighten * 0.4
+              : minBg - radialPenalty > minBgDistRequired;
+
+          mask[y * w + x] = isFg ? 1 : 0;
+          if (isFg) fgCount++;
+        }
+      }
+      return fgCount / total;
+    };
+
+    // If a single frame's foreground mask covers > 58% of the crop, background leaked in — tighten automatically
+    let tightenStep = 0;
+    let cov = runThresholdPass(0);
+    while (cov > 0.58 && tightenStep < 32) {
+      tightenStep += 8;
+      cov = runThresholdPass(tightenStep);
     }
   }
 
-  // Keep only foreground components connected to or near the center region, and fill small interior holes
-  const temp = new Uint8Array(total);
-  // Morphological closing (dilate then erode) to seal specular spots inside object
+  // Morphological close (3x3) + Keep connected components touching inner center zone
+  const closed = new Uint8Array(total);
   for (let y = 1; y < h - 1; y++) {
     for (let x = 1; x < w - 1; x++) {
       let sum = 0;
@@ -135,11 +206,11 @@ function segmentFrameForeground(
           sum += mask[(y + dy) * w + (x + dx)];
         }
       }
-      temp[y * w + x] = sum >= 4 ? 1 : 0;
+      closed[y * w + x] = sum >= 4 ? 1 : 0;
     }
   }
 
-  // Flood-fill background from (0,0) to fill interior holes cleanly
+  // Flood-fill background from corner (0,0) to fill interior specular holes cleanly
   const visitedBg = new Uint8Array(total);
   const queue = new Int32Array(total);
   let head = 0;
@@ -159,7 +230,7 @@ function segmentFrameForeground(
     ];
     for (let k = 0; k < 4; k++) {
       const nb = neighbors[k];
-      if (nb >= 0 && !visitedBg[nb] && temp[nb] === 0) {
+      if (nb >= 0 && !visitedBg[nb] && closed[nb] === 0) {
         visitedBg[nb] = 1;
         queue[tail++] = nb;
       }
@@ -173,9 +244,6 @@ function segmentFrameForeground(
   return mask;
 }
 
-/**
- * Generates an interactive preview image of the extracted silhouette mask for UI inspection.
- */
 export async function previewSilhouetteMask(
   frameDataUrl: string,
   sensitivity: number,
@@ -209,9 +277,9 @@ export async function previewSilhouetteMask(
   for (let i = 0; i < size * size; i++) {
     if (mask[i] === 0) {
       const idx = i * 4;
-      imgData.data[idx] = Math.round(imgData.data[idx] * 0.25);
-      imgData.data[idx + 1] = Math.round(imgData.data[idx + 1] * 0.25);
-      imgData.data[idx + 2] = Math.round(imgData.data[idx + 2] * 0.25);
+      imgData.data[idx] = Math.round(imgData.data[idx] * 0.22);
+      imgData.data[idx + 1] = Math.round(imgData.data[idx + 1] * 0.22);
+      imgData.data[idx + 2] = Math.round(imgData.data[idx + 2] * 0.22);
     }
   }
   ctx.putImageData(imgData, 0, 0);
@@ -220,8 +288,8 @@ export async function previewSilhouetteMask(
 
 /**
  * Builds an exact 3D mesh from captured 360-degree frames using:
- * 1. Multi-view foreground silhouette segmentation
- * 2. Perspective 3D Visual Hull Space Carving on a N^3 voxel grid
+ * 1. Center-vs-Border Likelihood Foreground Segmentation
+ * 2. Iterative Occupancy-Safe 3D Visual Hull Space Carving (never outputs a full cube!)
  * 3. Smooth Surface Nets isosurface extraction + Laplacian fairing
  * 4. Multi-view angle-weighted RGB projection from the real captured frames
  */
@@ -230,13 +298,15 @@ export async function buildExactVisualHullGeometry(
   options: {
     sensitivity?: number;
     bgFrameUrl?: string;
+    bgHex?: string;
+    tightBounds?: [number, number, number, number];
     gridRes?: number;
     targetMaxSpan?: number;
   } = {}
 ): Promise<{ geometry: THREE.BufferGeometry; size: THREE.Vector3 } | null> {
   if (!frames || frames.length < 4) return null;
 
-  const sensitivity = options.sensitivity ?? 0.48;
+  const baseSensitivity = options.sensitivity ?? 0.45;
   const N = options.gridRes ?? 44;
   const imgSize = 160;
   const targetMaxSpan = options.targetMaxSpan ?? 1.4;
@@ -256,7 +326,6 @@ export async function buildExactVisualHullGeometry(
     }
   }
 
-  // Decode all frames and compute foreground masks
   const canvas = document.createElement('canvas');
   canvas.width = imgSize;
   canvas.height = imgSize;
@@ -266,83 +335,108 @@ export async function buildExactVisualHullGeometry(
     frames.map((f) => loadImage(f.dataUrl).catch(() => null))
   );
 
-  const samples: FrameSample[] = [];
+  const rawSamples: { angleRad: number; rgba: Uint8ClampedArray }[] = [];
   for (let i = 0; i < frames.length; i++) {
     const img = loadedImages[i];
     if (!img) continue;
     ctx.clearRect(0, 0, imgSize, imgSize);
     ctx.drawImage(img, 0, 0, imgSize, imgSize);
-    const rgba = ctx.getImageData(0, 0, imgSize, imgSize).data;
-    const mask = segmentFrameForeground(rgba, imgSize, imgSize, sensitivity, bgRgba);
-    samples.push({
+    const rgba = new Uint8ClampedArray(ctx.getImageData(0, 0, imgSize, imgSize).data);
+    rawSamples.push({
       angleRad: (frames[i].angleDeg * Math.PI) / 180,
-      width: imgSize,
-      height: imgSize,
-      rgba: new Uint8ClampedArray(rgba),
-      mask,
+      rgba,
     });
   }
 
-  if (samples.length < 4) return null;
+  if (rawSamples.length < 4) return null;
 
-  // 1. 3D Visual Hull Space Carving in normalized cube [-0.5, 0.5]^3
   const totalVoxels = N * N * N;
   const occupancy = new Uint8Array(totalVoxels);
-  occupancy.fill(1);
-
   const camDist = 2.6;
   const focal = 2.15;
 
-  for (let sIdx = 0; sIdx < samples.length; sIdx++) {
-    const s = samples[sIdx];
-    const cosA = Math.cos(s.angleRad);
-    const sinA = Math.sin(s.angleRad);
+  let samples: FrameSample[] = [];
+  let solidCount = 0;
 
-    for (let iz = 0; iz < N; iz++) {
-      const wz = (iz + 0.5) / N - 0.5;
-      for (let iy = 0; iy < N; iy++) {
-        const wy = (iy + 0.5) / N - 0.5;
-        const rowOffset = (iz * N + iy) * N;
-        for (let ix = 0; ix < N; ix++) {
-          const vIdx = rowOffset + ix;
-          if (occupancy[vIdx] === 0) continue;
+  // Try carving with user sensitivity; if background clutter leaves > 62% of cube filled,
+  // automatically tighten segmentation so we NEVER return a giant uncarved cube!
+  const candidateSensitivities = [baseSensitivity, Math.max(0.16, baseSensitivity - 0.16), 0.14];
 
-          const wx = (ix + 0.5) / N - 0.5;
-          // Rotate world point into camera space at angleRad around Y
-          const cx = wx * cosA - wz * sinA;
-          const cz = wx * sinA + wz * cosA;
+  for (const sens of candidateSensitivities) {
+    samples = rawSamples.map((rs) => ({
+      angleRad: rs.angleRad,
+      width: imgSize,
+      height: imgSize,
+      rgba: rs.rgba,
+      mask: segmentFrameForeground(
+        rs.rgba,
+        imgSize,
+        imgSize,
+        sens,
+        bgRgba,
+        options.bgHex,
+        options.tightBounds
+      ),
+    }));
 
-          const depth = camDist - cz;
-          if (depth <= 0.2) {
-            occupancy[vIdx] = 0;
-            continue;
-          }
+    occupancy.fill(1);
+    for (let sIdx = 0; sIdx < samples.length; sIdx++) {
+      const s = samples[sIdx];
+      const cosA = Math.cos(s.angleRad);
+      const sinA = Math.sin(s.angleRad);
 
-          const u = 0.5 + (cx / depth) * focal;
-          const v = 0.5 - (wy / depth) * focal;
+      for (let iz = 0; iz < N; iz++) {
+        const wz = (iz + 0.5) / N - 0.5;
+        for (let iy = 0; iy < N; iy++) {
+          const wy = (iy + 0.5) / N - 0.5;
+          const rowOffset = (iz * N + iy) * N;
+          for (let ix = 0; ix < N; ix++) {
+            const vIdx = rowOffset + ix;
+            if (occupancy[vIdx] === 0) continue;
 
-          const px = Math.floor(u * s.width);
-          const py = Math.floor(v * s.height);
-          if (px < 0 || px >= s.width || py < 0 || py >= s.height) {
-            occupancy[vIdx] = 0;
-            continue;
-          }
-          if (s.mask[py * s.width + px] === 0) {
-            occupancy[vIdx] = 0;
+            const wx = (ix + 0.5) / N - 0.5;
+            const cx = wx * cosA - wz * sinA;
+            const cz = wx * sinA + wz * cosA;
+            const depth = camDist - cz;
+            if (depth <= 0.2) {
+              occupancy[vIdx] = 0;
+              continue;
+            }
+
+            const u = 0.5 + (cx / depth) * focal;
+            const v = 0.5 - (wy / depth) * focal;
+            const px = Math.floor(u * s.width);
+            const py = Math.floor(v * s.height);
+            if (px < 0 || px >= s.width || py < 0 || py >= s.height) {
+              occupancy[vIdx] = 0;
+              continue;
+            }
+            if (s.mask[py * s.width + px] === 0) {
+              occupancy[vIdx] = 0;
+            }
           }
         }
       }
     }
+
+    solidCount = 0;
+    for (let i = 0; i < totalVoxels; i++) {
+      if (occupancy[i] === 1) solidCount++;
+    }
+
+    const fillRatio = solidCount / totalVoxels;
+    if (fillRatio >= 0.015 && fillRatio <= 0.62) {
+      break;
+    }
   }
 
-  // Verify non-empty hull
-  let solidCount = 0;
-  for (let i = 0; i < totalVoxels; i++) {
-    if (occupancy[i] === 1) solidCount++;
+  const finalFill = solidCount / totalVoxels;
+  // Reject degenerate empty OR uncarved-cube hulls so objectBuilder cleanly uses sculpted textured mesh
+  if (solidCount < 32 || finalFill > 0.68) {
+    return null;
   }
-  if (solidCount < 16) return null;
 
-  // 2. Light 3D box smoothing of occupancy into a continuous scalar field for Surface Nets
+  // Smooth occupancy field for Surface Nets
   const field = new Float32Array(totalVoxels);
   const idx3 = (x: number, y: number, z: number) => (z * N + y) * N + x;
 
@@ -366,11 +460,9 @@ export async function buildExactVisualHullGeometry(
     }
   }
 
-  // 3. Surface Nets isosurface extraction at iso = 0.42
   const iso = 0.42;
   const cellVertIndex = new Int32Array((N - 1) * (N - 1) * (N - 1));
   cellVertIndex.fill(-1);
-
   const positions: number[] = [];
   const indices: number[] = [];
 
@@ -433,7 +525,6 @@ export async function buildExactVisualHullGeometry(
     }
   }
 
-  // Emit quads (split into 2 triangles) across every sign-changing grid edge
   const addQuad = (v0: number, v1: number, v2: number, v3: number, flip: boolean) => {
     if (v0 < 0 || v1 < 0 || v2 < 0 || v3 < 0) return;
     if (flip) {
@@ -447,7 +538,6 @@ export async function buildExactVisualHullGeometry(
     for (let y = 1; y < N - 1; y++) {
       for (let x = 1; x < N - 1; x++) {
         const f0 = field[idx3(x, y, z)] >= iso;
-        // Edge along +X (shared by 4 cells in Y,Z)
         if (x < N - 2) {
           const fx = field[idx3(x + 1, y, z)] >= iso;
           if (f0 !== fx) {
@@ -460,7 +550,6 @@ export async function buildExactVisualHullGeometry(
             );
           }
         }
-        // Edge along +Y
         if (y < N - 2) {
           const fy = field[idx3(x, y + 1, z)] >= iso;
           if (f0 !== fy) {
@@ -473,7 +562,6 @@ export async function buildExactVisualHullGeometry(
             );
           }
         }
-        // Edge along +Z
         if (z < N - 2) {
           const fz = field[idx3(x, y, z + 1)] >= iso;
           if (f0 !== fz) {
@@ -493,7 +581,6 @@ export async function buildExactVisualHullGeometry(
   if (positions.length === 0 || indices.length === 0) return null;
 
   const vertCount = positions.length / 3;
-  // 4. One pass of Laplacian vertex fairing to remove subtle grid stair-stepping
   const neighbors: number[][] = Array.from({ length: vertCount }, () => []);
   for (let i = 0; i < indices.length; i += 3) {
     const a = indices[i];
@@ -505,22 +592,25 @@ export async function buildExactVisualHullGeometry(
   }
 
   const smoothed = new Float32Array(positions);
-  for (let v = 0; v < vertCount; v++) {
-    const nbs = neighbors[v];
-    if (nbs.length === 0) continue;
-    let ax = 0;
-    let ay = 0;
-    let az = 0;
-    for (let k = 0; k < nbs.length; k++) {
-      const nb = nbs[k];
-      ax += positions[nb * 3];
-      ay += positions[nb * 3 + 1];
-      az += positions[nb * 3 + 2];
+  for (let pass = 0; pass < 2; pass++) {
+    const src = pass === 0 ? positions : new Float32Array(smoothed);
+    for (let v = 0; v < vertCount; v++) {
+      const nbs = neighbors[v];
+      if (nbs.length === 0) continue;
+      let ax = 0;
+      let ay = 0;
+      let az = 0;
+      for (let k = 0; k < nbs.length; k++) {
+        const nb = nbs[k];
+        ax += src[nb * 3];
+        ay += src[nb * 3 + 1];
+        az += src[nb * 3 + 2];
+      }
+      const inv = 1 / nbs.length;
+      smoothed[v * 3] = src[v * 3] * 0.55 + ax * inv * 0.45;
+      smoothed[v * 3 + 1] = src[v * 3 + 1] * 0.55 + ay * inv * 0.45;
+      smoothed[v * 3 + 2] = src[v * 3 + 2] * 0.55 + az * inv * 0.45;
     }
-    const inv = 1 / nbs.length;
-    smoothed[v * 3] = positions[v * 3] * 0.55 + ax * inv * 0.45;
-    smoothed[v * 3 + 1] = positions[v * 3 + 1] * 0.55 + ay * inv * 0.45;
-    smoothed[v * 3 + 2] = positions[v * 3 + 2] * 0.55 + az * inv * 0.45;
   }
 
   const geometry = new THREE.BufferGeometry();
@@ -528,7 +618,7 @@ export async function buildExactVisualHullGeometry(
   geometry.setIndex(indices);
   geometry.computeVertexNormals();
 
-  // 5. Multi-View Angle-Weighted RGB Color Baking onto every 3D vertex
+  // Multi-view RGB projection
   const normalAttr = geometry.attributes.normal;
   const colors = new Float32Array(vertCount * 3);
 
@@ -538,7 +628,6 @@ export async function buildExactVisualHullGeometry(
     const wz = smoothed[v * 3 + 2];
 
     const nx = normalAttr.getX(v);
-    const ny = normalAttr.getY(v);
     const nz = normalAttr.getZ(v);
 
     let rSum = 0;
@@ -551,11 +640,8 @@ export async function buildExactVisualHullGeometry(
       const cosA = Math.cos(s.angleRad);
       const sinA = Math.sin(s.angleRad);
 
-      // Camera view direction in world space (camera at [sinA, 0, cosA])
-      const camDirX = sinA;
-      const camDirZ = cosA;
-      const facing = nx * camDirX + nz * camDirZ;
-      if (facing <= 0.05) continue;
+      const facing = nx * sinA + nz * cosA;
+      if (facing <= 0.08) continue;
 
       const cx = wx * cosA - wz * sinA;
       const cz = wx * sinA + wz * cosA;
@@ -567,7 +653,6 @@ export async function buildExactVisualHullGeometry(
       const px = Math.min(s.width - 1, Math.max(0, Math.round(u * s.width)));
       const py = Math.min(s.height - 1, Math.max(0, Math.round(pyNorm * s.height)));
 
-      // Only pull color from pixels inside the segmented foreground silhouette
       const pIdx = py * s.width + px;
       if (s.mask[pIdx] === 0) continue;
 
@@ -580,13 +665,12 @@ export async function buildExactVisualHullGeometry(
     }
 
     if (wSum > 0.0001) {
-      // Convert sRGB vertex color to linear space so Three.js PBR tone mapping matches photo accurately
       const c = new THREE.Color(rSum / wSum, gSum / wSum, bSum / wSum).convertSRGBToLinear();
       colors[v * 3] = c.r;
       colors[v * 3 + 1] = c.g;
       colors[v * 3 + 2] = c.b;
     } else {
-      // Fallback for top/bottom faces where side cameras graze: blend nearest angle
+      // Sample nearest aligned angle for top/bottom grazing faces
       let bestSample = samples[0];
       let bestDot = -Infinity;
       for (const s of samples) {
@@ -623,7 +707,6 @@ export async function buildExactVisualHullGeometry(
 
   geometry.setAttribute('color', new THREE.BufferAttribute(colors, 3));
 
-  // Scale normalized mesh so largest dimension matches targetMaxSpan
   geometry.computeBoundingBox();
   const rawSize = new THREE.Vector3();
   geometry.boundingBox!.getSize(rawSize);

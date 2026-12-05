@@ -49,12 +49,14 @@ export const CaptureStudio: React.FC<CaptureStudioProps> = ({
   const [cameraActive, setCameraActive] = useState(false);
   const [cameraError, setCameraError] = useState<string | null>(null);
   const [boxAspect, setBoxAspect] = useState<BoundingBoxAspect>('cube');
+  const [boxWidth, setBoxWidth] = useState(0.58);
+  const [boxHeight, setBoxHeight] = useState(0.62);
+  const [boxTiltDeg, setBoxTiltDeg] = useState(26);
+  const [dragHandle, setDragHandle] = useState<'corner' | 'top' | null>(null);
+  const viewportBoxRef = useRef<HTMLDivElement | null>(null);
   const [isRecording, setIsRecording] = useState(false);
   const [frames, setFrames] = useState<AngleFrame[]>([]);
   const [activeAngleIdx, setActiveAngleIdx] = useState<number>(0);
-  const [hasSensor, setHasSensor] = useState(false);
-  const [sweepHint, setSweepHint] = useState<string | null>(null);
-  const lastHeadingSeenRef = useRef<number | null>(null);
   const [isExtractingVideo, setIsExtractingVideo] = useState(false);
   const [extractProgress, setExtractProgress] = useState(0);
 
@@ -125,41 +127,59 @@ export const CaptureStudio: React.FC<CaptureStudioProps> = ({
     return () => stopCamera();
   }, [startCamera, stopCamera]);
 
-  // Listen to device compass heading while sweeping around the object
+  // Track device pitch subtly so 3D capture box tilts with camera angle
   useEffect(() => {
-    // Heading of the direction the rear camera points to. Unlike raw `alpha`,
-    // this stays correct when the phone is held upright (portrait) while orbiting.
     const onOrient = (e: DeviceOrientationEvent) => {
-      if (
-        typeof e.alpha !== 'number' ||
-        typeof e.beta !== 'number' ||
-        typeof e.gamma !== 'number'
-      ) {
-        return;
+      if (typeof e.alpha === 'number') {
+        currentHeadingRef.current = e.alpha;
       }
-      const rad = Math.PI / 180;
-      const cA = Math.cos(e.alpha * rad);
-      const sA = Math.sin(e.alpha * rad);
-      const sB = Math.sin(e.beta * rad);
-      const cG = Math.cos(e.gamma * rad);
-      const sG = Math.sin(e.gamma * rad);
-      const vx = -cA * sG - sA * sB * cG;
-      const vy = -sA * sG + cA * sB * cG;
-      let heading = Math.atan2(vx, vy) / rad;
-      if (heading < 0) heading += 360;
-      currentHeadingRef.current = heading;
-      setHasSensor(true);
+      if (!dragHandle && typeof e.beta === 'number') {
+        const mapped = Math.max(12, Math.min(58, e.beta * 0.55));
+        setBoxTiltDeg(mapped);
+      }
     };
     window.addEventListener('deviceorientation', onOrient);
     return () => window.removeEventListener('deviceorientation', onOrient);
-  }, []);
+  }, [dragHandle]);
+
+  const applyBoxPreset = (key: BoundingBoxAspect) => {
+    setBoxAspect(key);
+    setBoxWidth(BOX_RATIOS[key].w);
+    setBoxHeight(BOX_RATIOS[key].h);
+  };
+
+  useEffect(() => {
+    if (!dragHandle) return;
+    const onMove = (e: PointerEvent) => {
+      const el = viewportBoxRef.current;
+      if (!el) return;
+      const rect = el.getBoundingClientRect();
+      const nx = (e.clientX - rect.left) / rect.width;
+      const ny = (e.clientY - rect.top) / rect.height;
+      if (dragHandle === 'corner') {
+        const w = Math.max(0.28, Math.min(0.86, Math.abs(nx - 0.5) * 2));
+        const h = Math.max(0.28, Math.min(0.86, Math.abs(ny - 0.52) * 2));
+        setBoxWidth(Number(w.toFixed(3)));
+        setBoxHeight(Number(h.toFixed(3)));
+      } else if (dragHandle === 'top') {
+        const tilt = Math.max(10, Math.min(62, (0.55 - ny) * 110));
+        setBoxTiltDeg(Math.round(tilt));
+      }
+    };
+    const onUp = () => setDragHandle(null);
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    return () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+    };
+  }, [dragHandle]);
 
   const cropFrameFromElement = useCallback(
     (source: HTMLVideoElement | HTMLImageElement, srcW: number, srcH: number): string | null => {
       if (!srcW || !srcH) return null;
-      const ratio = BOX_RATIOS[boxAspect];
-      const cropW = srcW * ratio.w;
-      const cropH = srcH * ratio.h;
+      const cropW = srcW * boxWidth;
+      const cropH = srcH * boxHeight;
       const sx = (srcW - cropW) / 2;
       const sy = (srcH - cropH) / 2;
 
@@ -170,7 +190,6 @@ export const CaptureStudio: React.FC<CaptureStudioProps> = ({
       const ctx = canvas.getContext('2d');
       if (!ctx) return null;
 
-      // Fit cropped bounding box cleanly into square texture frame
       ctx.fillStyle = '#141619';
       ctx.fillRect(0, 0, outSize, outSize);
       const scale = Math.min(outSize / cropW, outSize / cropH);
@@ -182,7 +201,7 @@ export const CaptureStudio: React.FC<CaptureStudioProps> = ({
       ctx.drawImage(source, sx, sy, cropW, cropH, dx, dy, dw, dh);
       return canvas.toDataURL('image/jpeg', 0.78);
     },
-    [boxAspect]
+    [boxWidth, boxHeight]
   );
 
   const syncFramesFromMap = useCallback(() => {
@@ -248,10 +267,8 @@ export const CaptureStudio: React.FC<CaptureStudioProps> = ({
     }
 
     setSubmitError(null);
-    setSweepHint(null);
     setIsRecording(true);
     startHeadingRef.current = currentHeadingRef.current;
-    lastHeadingSeenRef.current = null;
     let stepCursor = capturedSectorsRef.current.size;
 
     try {
@@ -266,55 +283,28 @@ export const CaptureStudio: React.FC<CaptureStudioProps> = ({
     snapSingleFrame(stepCursor % TOTAL_SECTORS);
     stepCursor++;
 
-    const hasSensorNow = startHeadingRef.current !== null;
-    setSweepHint(
-      hasSensorNow
-        ? 'Object ke gird dheere dheere clockwise (ghari ki disha) chalein. Phone object par rakhein.'
-        : 'Motion sensor nahi mila — har kuch der baad photo khud li jayegi, object ke gird chalte rahein.'
-    );
-
-    let timedTicks = 0;
     sweepTimerRef.current = window.setInterval(() => {
       if (capturedSectorsRef.current.size >= TOTAL_SECTORS) {
         stopRecordingSweep();
-        setSweepHint('Poora 360° mukammal! Neeche "Reconstruct" dabayein.');
         return;
       }
 
-      const start = startHeadingRef.current;
-      const now = currentHeadingRef.current;
-
-      // No motion sensor (desktop / permission denied): slow timed fallback
-      if (start === null || now === null) {
-        timedTicks++;
-        if (timedTicks % 12 === 0) {
-          snapSingleFrame(stepCursor % TOTAL_SECTORS);
-          stepCursor++;
+      let targetSector = stepCursor % TOTAL_SECTORS;
+      if (
+        startHeadingRef.current !== null &&
+        currentHeadingRef.current !== null
+      ) {
+        const delta =
+          ((currentHeadingRef.current - startHeadingRef.current) % 360 + 360) % 360;
+        const headingSector = Math.floor((delta / 360) * TOTAL_SECTORS) % TOTAL_SECTORS;
+        if (delta > 8 && !capturedSectorsRef.current.has(headingSector)) {
+          targetSector = headingSector;
         }
-        return;
       }
 
-      // Angle travelled around the object, 0..360 (clockwise)
-      const delta = (((now - start) % 360) + 360) % 360;
-
-      // Walking the wrong way: delta jumps to ~350 right after start.
-      if (capturedSectorsRef.current.size <= 1 && delta > 300) {
-        setSweepHint('Ulta ghoom rahe hain — clockwise (ghari ki disha) chalein.');
-        return;
-      }
-      setSweepHint(null);
-
-      const sector = Math.floor((delta / 360) * TOTAL_SECTORS) % TOTAL_SECTORS;
-      const moved =
-        lastHeadingSeenRef.current === null ||
-        Math.abs(now - lastHeadingSeenRef.current) > 0.6;
-      lastHeadingSeenRef.current = now;
-
-      // Only take a photo when a NEW sector is reached
-      if (moved && !capturedSectorsRef.current.has(sector)) {
-        snapSingleFrame(sector);
-      }
-    }, 120);
+      snapSingleFrame(targetSector);
+      stepCursor++;
+    }, 380);
   }, [cameraActive, snapSingleFrame, stopRecordingSweep]);
 
   const handleVideoFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -500,18 +490,69 @@ export const CaptureStudio: React.FC<CaptureStudioProps> = ({
     }
   };
 
-  const activeRatio = BOX_RATIOS[boxAspect];
   const coveragePct = Math.round((frames.length / TOTAL_SECTORS) * 100);
+
+  // Project 3D bounding box corners into 800x600 SVG coordinates
+  const project3DBox = () => {
+    const W = 800;
+    const H = 600;
+    const bw = W * boxWidth;
+    const bh = H * boxHeight;
+    const tiltRad = (boxTiltDeg * Math.PI) / 180;
+    const cosT = Math.cos(tiltRad);
+    const sinT = Math.sin(tiltRad);
+    const halfW = bw * 0.44;
+    const halfH = bh * 0.44;
+    const halfD = halfW * 0.85;
+    const focal = 920;
+
+    const projectPt = (x: number, y: number, z: number): [number, number] => {
+      // Rotate around X by tiltRad
+      const yr = y * cosT - z * sinT;
+      const zr = y * sinT + z * cosT;
+      const denom = Math.max(260, focal - zr);
+      const s = focal / denom;
+      return [W / 2 + x * s, H * 0.52 - yr * s];
+    };
+
+    // 8 cube vertices: bottom 0..3, top 4..7
+    const pts: [number, number][] = [
+      projectPt(-halfW, -halfH, -halfD), // 0: back-left-bottom
+      projectPt(halfW, -halfH, -halfD),  // 1: back-right-bottom
+      projectPt(halfW, -halfH, halfD),   // 2: front-right-bottom
+      projectPt(-halfW, -halfH, halfD),  // 3: front-left-bottom
+      projectPt(-halfW, halfH, -halfD),  // 4: back-left-top
+      projectPt(halfW, halfH, -halfD),   // 5: back-right-top
+      projectPt(halfW, halfH, halfD),    // 6: front-right-top
+      projectPt(-halfW, halfH, halfD),   // 7: front-left-top
+    ];
+
+    // Project 24-sector orbital base ring on bottom plane y = -halfH
+    const ringSegments = Array.from({ length: TOTAL_SECTORS }).map((_, i) => {
+      const a0 = (i / TOTAL_SECTORS) * Math.PI * 2;
+      const a1 = ((i + 0.68) / TOTAL_SECTORS) * Math.PI * 2;
+      const rx = halfW * 1.18;
+      const rz = halfD * 1.18;
+      const p0 = projectPt(Math.cos(a0) * rx, -halfH, Math.sin(a0) * rz);
+      const p1 = projectPt(Math.cos(a1) * rx, -halfH, Math.sin(a1) * rz);
+      return { p0, p1, captured: capturedSectorsRef.current.has(i) };
+    });
+
+    const topTiltHandle = projectPt(0, halfH, 0);
+    return { pts, ringSegments, topTiltHandle };
+  };
+
+  const box3d = project3DBox();
 
   return (
     <div className="max-w-7xl mx-auto px-4 sm:px-6 py-6 sm:py-8">
       <div className="flex flex-wrap items-center justify-between gap-4 mb-6">
         <div>
           <h1 className="text-2xl sm:text-3xl font-semibold tracking-tight text-[#111315]">
-            360° Bounding-Box Capture Studio
+            360° Object Capture Studio
           </h1>
           <p className="text-sm text-[#575C63] mt-1">
-            Enclose your object inside the calibration box and sweep 360° around every face to build its AR 3D model.
+            Enclose the whole object inside the 3D box, drag the glowing handles to fit, and sweep 360° around it.
           </p>
         </div>
         <button
@@ -527,7 +568,7 @@ export const CaptureStudio: React.FC<CaptureStudioProps> = ({
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-        {/* Left/Center Camera & 3D Box Enclosure Viewport */}
+        {/* Left/Center Camera & Interactive 3D Box Enclosure Viewport */}
         <div className="lg:col-span-7 bg-[#121417] rounded-2xl overflow-hidden border border-black/10">
           {/* Box Aspect Toolbar */}
           <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 border-b border-white/10 bg-[#181B20]">
@@ -536,7 +577,7 @@ export const CaptureStudio: React.FC<CaptureStudioProps> = ({
                 <button
                   key={key}
                   type="button"
-                  onClick={() => setBoxAspect(key)}
+                  onClick={() => applyBoxPreset(key)}
                   className={`px-2.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
                     boxAspect === key
                       ? 'bg-white text-[#111315]'
@@ -553,8 +594,11 @@ export const CaptureStudio: React.FC<CaptureStudioProps> = ({
             </div>
           </div>
 
-          {/* Live Viewfinder + Bounding Box + 360 Orbital Ring */}
-          <div className="relative aspect-[4/3] w-full bg-[#0C0E11] overflow-hidden flex items-center justify-center">
+          {/* Live Viewfinder + Draggable 3D Wireframe Box */}
+          <div
+            ref={viewportBoxRef}
+            className="relative aspect-[4/3] w-full bg-[#0C0E11] overflow-hidden flex items-center justify-center touch-none select-none"
+          >
             <video
               ref={videoRef}
               playsInline
@@ -563,7 +607,7 @@ export const CaptureStudio: React.FC<CaptureStudioProps> = ({
             />
 
             {!cameraActive && (
-              <div className="absolute inset-0 flex flex-col items-center justify-center p-6 text-center">
+              <div className="absolute inset-0 flex flex-col items-center justify-center p-6 text-center z-20">
                 <Camera className="w-10 h-10 text-white/35 mb-3" />
                 <p className="text-sm text-white/80 max-w-md mb-4">
                   {cameraError || 'Initializing camera feed...'}
@@ -590,134 +634,143 @@ export const CaptureStudio: React.FC<CaptureStudioProps> = ({
               </div>
             )}
 
-            {/* 3D Calibration Bounding Box & 24-Sector Orbital Ring */}
+            {/* Top Viewfinder Guidance Banner (Matching Reference UI) */}
+            {cameraActive && (
+              <div className="absolute top-3 left-1/2 -translate-x-1/2 z-10 w-[min(92%,460px)] pointer-events-none text-center">
+                <div className="bg-black/55 rounded-xl px-4 py-2 text-white">
+                  <div className="text-xs font-semibold">Object Capture</div>
+                  <div className="text-[11px] text-white/85 mt-0.5">
+                    Move around so the whole object stays inside the box. Drag handles to resize.
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {/* 3D Perspective Bounding Box + Glowing Handles + Base Orbital Ring */}
             <svg
               viewBox="0 0 800 600"
-              className="absolute inset-0 w-full h-full pointer-events-none"
-              aria-hidden="true"
+              className="absolute inset-0 w-full h-full z-10"
             >
-              {/* Subtle Vignette */}
               <defs>
-                <radialGradient id="boxVignette" cx="50%" cy="50%" r="55%">
-                  <stop offset="60%" stopColor="rgba(0,0,0,0)" />
-                  <stop offset="100%" stopColor="rgba(0,0,0,0.52)" />
+                <radialGradient id="boxVignette" cx="50%" cy="50%" r="58%">
+                  <stop offset="58%" stopColor="rgba(0,0,0,0)" />
+                  <stop offset="100%" stopColor="rgba(0,0,0,0.5)" />
                 </radialGradient>
               </defs>
-              <rect width="800" height="600" fill="url(#boxVignette)" />
+              <rect width="800" height="600" fill="url(#boxVignette)" className="pointer-events-none" />
 
-              {/* 24-Sector 360° Progress Ring at base */}
-              <g transform="translate(400, 300)">
-                {Array.from({ length: TOTAL_SECTORS }).map((_, i) => {
-                  const a0 = ((i / TOTAL_SECTORS) * 360 - 90) * (Math.PI / 180);
-                  const a1 = (((i + 0.72) / TOTAL_SECTORS) * 360 - 90) * (Math.PI / 180);
-                  const r = 248;
-                  const x1 = Math.cos(a0) * r;
-                  const y1 = Math.sin(a0) * (r * 0.85);
-                  const x2 = Math.cos(a1) * r;
-                  const y2 = Math.sin(a1) * (r * 0.85);
-                  const captured = capturedSectorsRef.current.has(i);
+              {/* 24-Sector 360° Orbital Ring on the table plane */}
+              <g className="pointer-events-none">
+                {box3d.ringSegments.map((seg, i) => (
+                  <line
+                    key={i}
+                    x1={seg.p0[0]}
+                    y1={seg.p0[1]}
+                    x2={seg.p1[0]}
+                    y2={seg.p1[1]}
+                    stroke={seg.captured ? '#E04F26' : 'rgba(255,255,255,0.34)'}
+                    strokeWidth={seg.captured ? 6 : 3.5}
+                    strokeLinecap="round"
+                  />
+                ))}
+              </g>
+
+              {/* 12 Edges of 3D Perspective Bounding Box */}
+              <g className="pointer-events-none">
+                {[
+                  [0, 1], [1, 2], [2, 3], [3, 0], // bottom base
+                  [4, 5], [5, 6], [6, 7], [7, 4], // top cap
+                  [0, 4], [1, 5], [2, 6], [3, 7], // vertical pillars
+                ].map(([a, b], idx) => {
+                  const isFront = a >= 2 && b >= 2;
                   return (
                     <line
-                      key={i}
-                      x1={x1}
-                      y1={y1}
-                      x2={x2}
-                      y2={y2}
-                      stroke={captured ? '#E04F26' : 'rgba(255,255,255,0.22)'}
-                      strokeWidth={captured ? 5 : 3}
-                      strokeLinecap="round"
+                      key={idx}
+                      x1={box3d.pts[a][0]}
+                      y1={box3d.pts[a][1]}
+                      x2={box3d.pts[b][0]}
+                      y2={box3d.pts[b][1]}
+                      stroke={isRecording ? '#E04F26' : isFront ? 'rgba(255,255,255,0.95)' : 'rgba(255,255,255,0.55)'}
+                      strokeWidth={isFront ? 2.6 : 1.6}
                     />
                   );
                 })}
               </g>
 
-              {/* Perspective Enclosing Bounding Box */}
-              {(() => {
-                const bw = 800 * activeRatio.w;
-                const bh = 600 * activeRatio.h;
-                const x0 = (800 - bw) / 2;
-                const y0 = (600 - bh) / 2;
-                const x1 = x0 + bw;
-                const y1 = y0 + bh;
-                const inset = 28;
-                const corner = 24;
-                const boxStroke = isRecording ? '#E04F26' : '#FFFFFF';
+              {/* Draggable Glowing Corner Resize Handles */}
+              {[2, 3, 6, 7].map((ptIdx) => {
+                const [hx, hy] = box3d.pts[ptIdx];
                 return (
-                  <g>
-                    {/* Back depth plane */}
-                    <rect
-                      x={x0 + inset}
-                      y={y0 + inset * 0.7}
-                      width={bw - inset * 2}
-                      height={bh - inset * 1.4}
-                      fill="none"
-                      stroke="rgba(255,255,255,0.24)"
-                      strokeWidth="1.2"
-                      strokeDasharray="6 6"
+                  <g
+                    key={ptIdx}
+                    onPointerDown={(e) => {
+                      e.stopPropagation();
+                      setDragHandle('corner');
+                    }}
+                    className="cursor-nwse-resize"
+                  >
+                    <circle cx={hx} cy={hy} r={20} fill="transparent" />
+                    <circle
+                      cx={hx}
+                      cy={hy}
+                      r={7}
+                      fill="#FFFFFF"
+                      stroke={isRecording ? '#E04F26' : 'rgba(255,255,255,0.75)'}
+                      strokeWidth={3}
                     />
-                    {/* Depth struts */}
-                    <line x1={x0} y1={y0} x2={x0 + inset} y2={y0 + inset * 0.7} stroke="rgba(255,255,255,0.3)" strokeWidth="1.2" />
-                    <line x1={x1} y1={y0} x2={x1 - inset} y2={y0 + inset * 0.7} stroke="rgba(255,255,255,0.3)" strokeWidth="1.2" />
-                    <line x1={x0} y1={y1} x2={x0 + inset} y2={y1 - inset * 0.7} stroke="rgba(255,255,255,0.3)" strokeWidth="1.2" />
-                    <line x1={x1} y1={y1} x2={x1 - inset} y2={y1 - inset * 0.7} stroke="rgba(255,255,255,0.3)" strokeWidth="1.2" />
-
-                    {/* Front bounding box frame */}
-                    <rect
-                      x={x0}
-                      y={y0}
-                      width={bw}
-                      height={bh}
-                      fill="none"
-                      stroke="rgba(255,255,255,0.28)"
-                      strokeWidth="1.5"
-                    />
-
-                    {/* Corner Registration Brackets */}
-                    <path
-                      d={`M ${x0} ${y0 + corner} L ${x0} ${y0} L ${x0 + corner} ${y0}`}
-                      fill="none"
-                      stroke={boxStroke}
-                      strokeWidth="3.5"
-                    />
-                    <path
-                      d={`M ${x1 - corner} ${y0} L ${x1} ${y0} L ${x1} ${y0 + corner}`}
-                      fill="none"
-                      stroke={boxStroke}
-                      strokeWidth="3.5"
-                    />
-                    <path
-                      d={`M ${x0} ${y1 - corner} L ${x0} ${y1} L ${x0 + corner} ${y1}`}
-                      fill="none"
-                      stroke={boxStroke}
-                      strokeWidth="3.5"
-                    />
-                    <path
-                      d={`M ${x1 - corner} ${y1} L ${x1} ${y1} L ${x1} ${y1 - corner}`}
-                      fill="none"
-                      stroke={boxStroke}
-                      strokeWidth="3.5"
-                    />
-
-                    {/* Center Alignment Crosshair */}
-                    <line x1="388" y1="300" x2="412" y2="300" stroke="rgba(255,255,255,0.55)" strokeWidth="1.5" />
-                    <line x1="400" y1="288" x2="400" y2="312" stroke="rgba(255,255,255,0.55)" strokeWidth="1.5" />
                   </g>
                 );
-              })()}
+              })}
+
+              {/* Top Depth/Tilt Handle */}
+              <g
+                onPointerDown={(e) => {
+                  e.stopPropagation();
+                  setDragHandle('top');
+                }}
+                className="cursor-ns-resize"
+              >
+                <circle cx={box3d.topTiltHandle[0]} cy={box3d.topTiltHandle[1]} r={20} fill="transparent" />
+                <circle
+                  cx={box3d.topTiltHandle[0]}
+                  cy={box3d.topTiltHandle[1]}
+                  r={7}
+                  fill="#E04F26"
+                  stroke="#FFFFFF"
+                  strokeWidth={2.5}
+                />
+              </g>
             </svg>
 
-            {/* Live guidance while sweeping */}
-            {isRecording && sweepHint && (
-              <div className="absolute top-3 inset-x-3 flex justify-center pointer-events-none">
-                <div className="max-w-md text-center text-xs sm:text-sm font-medium text-white bg-black/70 backdrop-blur px-3 py-2 rounded-xl">
-                  {sweepHint}
-                </div>
+            {/* Quick Start Capture CTA anchored inside bottom center of viewfinder */}
+            {cameraActive && (
+              <div className="absolute bottom-3.5 left-1/2 -translate-x-1/2 z-20">
+                {!isRecording ? (
+                  <button
+                    type="button"
+                    disabled={isExtractingVideo}
+                    onClick={startRecordingSweep}
+                    className="px-6 py-2.5 text-sm font-medium bg-[#2563EB] hover:bg-[#1D4ED8] text-white rounded-full shadow-lg inline-flex items-center gap-2 whitespace-nowrap"
+                  >
+                    <Video className="w-4 h-4" />
+                    Start Capture
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={stopRecordingSweep}
+                    className="px-6 py-2.5 text-sm font-medium bg-[#E04F26] hover:bg-[#c8431e] text-white rounded-full shadow-lg inline-flex items-center gap-2 whitespace-nowrap"
+                  >
+                    <Square className="w-4 h-4 fill-current" />
+                    Stop ({frames.length}/24)
+                  </button>
+                )}
               </div>
             )}
 
             {/* Video Extraction Progress Overlay */}
             {isExtractingVideo && (
-              <div className="absolute inset-0 bg-black/75 flex flex-col items-center justify-center p-6 text-white">
+              <div className="absolute inset-0 z-30 bg-black/75 flex flex-col items-center justify-center p-6 text-white">
                 <Loader2 className="w-8 h-8 animate-spin text-[#E04F26] mb-3" />
                 <p className="text-sm font-medium">
                   Extracting 360° bounding-box frames ({extractProgress}%)
@@ -726,29 +779,9 @@ export const CaptureStudio: React.FC<CaptureStudioProps> = ({
             )}
           </div>
 
-          {/* Primary Capture Controls Bar */}
+          {/* Secondary Capture Controls Bar */}
           <div className="p-4 bg-[#181B20] border-t border-white/10 flex flex-wrap items-center justify-between gap-3">
-            <div className="flex flex-wrap items-center gap-2.5">
-              {!isRecording ? (
-                <button
-                  type="button"
-                  disabled={!cameraActive || isExtractingVideo}
-                  onClick={startRecordingSweep}
-                  className="px-4 py-2.5 text-sm font-medium bg-[#E04F26] text-white rounded-xl hover:bg-[#c8431e] disabled:opacity-40 transition-colors inline-flex items-center gap-2 whitespace-nowrap shrink-0"
-                >
-                  <Video className="w-4 h-4" />
-                  Start 360° Video Sweep
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  onClick={stopRecordingSweep}
-                  className="px-4 py-2.5 text-sm font-medium bg-white text-[#111315] rounded-xl hover:bg-white/90 transition-colors inline-flex items-center gap-2 whitespace-nowrap shrink-0"
-                >
-                  <Square className="w-4 h-4 fill-current text-[#E04F26]" />
-                  Stop Sweep ({frames.length}/24)
-                </button>
-              )}
+            <div className="flex flex-wrap items-center gap-2">
 
               <button
                 type="button"

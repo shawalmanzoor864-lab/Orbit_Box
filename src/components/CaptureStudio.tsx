@@ -52,6 +52,9 @@ export const CaptureStudio: React.FC<CaptureStudioProps> = ({
   const [isRecording, setIsRecording] = useState(false);
   const [frames, setFrames] = useState<AngleFrame[]>([]);
   const [activeAngleIdx, setActiveAngleIdx] = useState<number>(0);
+  const [hasSensor, setHasSensor] = useState(false);
+  const [sweepHint, setSweepHint] = useState<string | null>(null);
+  const lastHeadingSeenRef = useRef<number | null>(null);
   const [isExtractingVideo, setIsExtractingVideo] = useState(false);
   const [extractProgress, setExtractProgress] = useState(0);
 
@@ -124,10 +127,28 @@ export const CaptureStudio: React.FC<CaptureStudioProps> = ({
 
   // Listen to device compass heading while sweeping around the object
   useEffect(() => {
+    // Heading of the direction the rear camera points to. Unlike raw `alpha`,
+    // this stays correct when the phone is held upright (portrait) while orbiting.
     const onOrient = (e: DeviceOrientationEvent) => {
-      if (typeof e.alpha === 'number') {
-        currentHeadingRef.current = e.alpha;
+      if (
+        typeof e.alpha !== 'number' ||
+        typeof e.beta !== 'number' ||
+        typeof e.gamma !== 'number'
+      ) {
+        return;
       }
+      const rad = Math.PI / 180;
+      const cA = Math.cos(e.alpha * rad);
+      const sA = Math.sin(e.alpha * rad);
+      const sB = Math.sin(e.beta * rad);
+      const cG = Math.cos(e.gamma * rad);
+      const sG = Math.sin(e.gamma * rad);
+      const vx = -cA * sG - sA * sB * cG;
+      const vy = -sA * sG + cA * sB * cG;
+      let heading = Math.atan2(vx, vy) / rad;
+      if (heading < 0) heading += 360;
+      currentHeadingRef.current = heading;
+      setHasSensor(true);
     };
     window.addEventListener('deviceorientation', onOrient);
     return () => window.removeEventListener('deviceorientation', onOrient);
@@ -227,8 +248,10 @@ export const CaptureStudio: React.FC<CaptureStudioProps> = ({
     }
 
     setSubmitError(null);
+    setSweepHint(null);
     setIsRecording(true);
     startHeadingRef.current = currentHeadingRef.current;
+    lastHeadingSeenRef.current = null;
     let stepCursor = capturedSectorsRef.current.size;
 
     try {
@@ -243,28 +266,55 @@ export const CaptureStudio: React.FC<CaptureStudioProps> = ({
     snapSingleFrame(stepCursor % TOTAL_SECTORS);
     stepCursor++;
 
+    const hasSensorNow = startHeadingRef.current !== null;
+    setSweepHint(
+      hasSensorNow
+        ? 'Object ke gird dheere dheere clockwise (ghari ki disha) chalein. Phone object par rakhein.'
+        : 'Motion sensor nahi mila — har kuch der baad photo khud li jayegi, object ke gird chalte rahein.'
+    );
+
+    let timedTicks = 0;
     sweepTimerRef.current = window.setInterval(() => {
       if (capturedSectorsRef.current.size >= TOTAL_SECTORS) {
         stopRecordingSweep();
+        setSweepHint('Poora 360° mukammal! Neeche "Reconstruct" dabayein.');
         return;
       }
 
-      let targetSector = stepCursor % TOTAL_SECTORS;
-      if (
-        startHeadingRef.current !== null &&
-        currentHeadingRef.current !== null
-      ) {
-        const delta =
-          ((currentHeadingRef.current - startHeadingRef.current) % 360 + 360) % 360;
-        const headingSector = Math.floor((delta / 360) * TOTAL_SECTORS) % TOTAL_SECTORS;
-        if (delta > 8 && !capturedSectorsRef.current.has(headingSector)) {
-          targetSector = headingSector;
+      const start = startHeadingRef.current;
+      const now = currentHeadingRef.current;
+
+      // No motion sensor (desktop / permission denied): slow timed fallback
+      if (start === null || now === null) {
+        timedTicks++;
+        if (timedTicks % 12 === 0) {
+          snapSingleFrame(stepCursor % TOTAL_SECTORS);
+          stepCursor++;
         }
+        return;
       }
 
-      snapSingleFrame(targetSector);
-      stepCursor++;
-    }, 380);
+      // Angle travelled around the object, 0..360 (clockwise)
+      const delta = (((now - start) % 360) + 360) % 360;
+
+      // Walking the wrong way: delta jumps to ~350 right after start.
+      if (capturedSectorsRef.current.size <= 1 && delta > 300) {
+        setSweepHint('Ulta ghoom rahe hain — clockwise (ghari ki disha) chalein.');
+        return;
+      }
+      setSweepHint(null);
+
+      const sector = Math.floor((delta / 360) * TOTAL_SECTORS) % TOTAL_SECTORS;
+      const moved =
+        lastHeadingSeenRef.current === null ||
+        Math.abs(now - lastHeadingSeenRef.current) > 0.6;
+      lastHeadingSeenRef.current = now;
+
+      // Only take a photo when a NEW sector is reached
+      if (moved && !capturedSectorsRef.current.has(sector)) {
+        snapSingleFrame(sector);
+      }
+    }, 120);
   }, [cameraActive, snapSingleFrame, stopRecordingSweep]);
 
   const handleVideoFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -655,6 +705,15 @@ export const CaptureStudio: React.FC<CaptureStudioProps> = ({
                 );
               })()}
             </svg>
+
+            {/* Live guidance while sweeping */}
+            {isRecording && sweepHint && (
+              <div className="absolute top-3 inset-x-3 flex justify-center pointer-events-none">
+                <div className="max-w-md text-center text-xs sm:text-sm font-medium text-white bg-black/70 backdrop-blur px-3 py-2 rounded-xl">
+                  {sweepHint}
+                </div>
+              </div>
+            )}
 
             {/* Video Extraction Progress Overlay */}
             {isExtractingVideo && (

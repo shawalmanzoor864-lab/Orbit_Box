@@ -127,7 +127,6 @@ export const CaptureStudio: React.FC<CaptureStudioProps> = ({
     return () => stopCamera();
   }, [startCamera, stopCamera]);
 
-  // Track device pitch subtly so 3D capture box tilts with camera angle
   useEffect(() => {
     const onOrient = (e: DeviceOrientationEvent) => {
       if (typeof e.alpha === 'number') {
@@ -183,7 +182,7 @@ export const CaptureStudio: React.FC<CaptureStudioProps> = ({
       const sx = (srcW - cropW) / 2;
       const sy = (srcH - cropH) / 2;
 
-      const outSize = 360;
+      const outSize = 300;
       const canvas = document.createElement('canvas');
       canvas.width = outSize;
       canvas.height = outSize;
@@ -199,7 +198,7 @@ export const CaptureStudio: React.FC<CaptureStudioProps> = ({
       const dy = (outSize - dh) / 2;
 
       ctx.drawImage(source, sx, sy, cropW, cropH, dx, dy, dw, dh);
-      return canvas.toDataURL('image/jpeg', 0.78);
+      return canvas.toDataURL('image/jpeg', 0.72);
     },
     [boxWidth, boxHeight]
   );
@@ -220,7 +219,6 @@ export const CaptureStudio: React.FC<CaptureStudioProps> = ({
 
       let sector = explicitSector;
       if (sector === undefined) {
-        // Find next empty sector
         for (let i = 0; i < TOTAL_SECTORS; i++) {
           if (!capturedSectorsRef.current.has(i)) {
             sector = i;
@@ -254,7 +252,6 @@ export const CaptureStudio: React.FC<CaptureStudioProps> = ({
   const startRecordingSweep = useCallback(async () => {
     if (!cameraActive || !streamRef.current) return;
 
-    // Request iOS motion permission on gesture if available
     const DevOrient = DeviceOrientationEvent as unknown as {
       requestPermission?: () => Promise<'granted' | 'denied'>;
     };
@@ -279,7 +276,6 @@ export const CaptureStudio: React.FC<CaptureStudioProps> = ({
       // MediaRecorder optional; frame capture continues via canvas sampling
     }
 
-    // Immediate first frame at 0°
     snapSingleFrame(stepCursor % TOTAL_SECTORS);
     stepCursor++;
 
@@ -470,9 +466,27 @@ export const CaptureStudio: React.FC<CaptureStudioProps> = ({
         }),
       });
 
-      const payload = await res.json();
-      if (!res.ok) {
-        setSubmitError(payload.error || 'Failed to reconstruct 3D object.');
+      const rawText = await res.text();
+      let payload: { object?: CapturedObject; error?: string; code?: string } = {};
+      try {
+        payload = rawText ? JSON.parse(rawText) : {};
+      } catch {
+        payload = {};
+      }
+
+      if (!res.ok || !payload.object) {
+        if (res.status === 404) {
+          setSubmitError(
+            'API route /api/objects returned 404 (not found). Make sure the backend server (server.ts) is running and not deployed as static files only.'
+          );
+        } else {
+          setSubmitError(
+            payload.error ||
+              (rawText && rawText.length < 180
+                ? rawText
+                : `Server error (${res.status}) while reconstructing 3D object.`)
+          );
+        }
         if (payload.code === 'AI_ANALYSIS_ERROR') {
           setShowManualFallback(true);
         }
@@ -492,7 +506,6 @@ export const CaptureStudio: React.FC<CaptureStudioProps> = ({
 
   const coveragePct = Math.round((frames.length / TOTAL_SECTORS) * 100);
 
-  // Project 3D bounding box corners into 800x600 SVG coordinates
   const project3DBox = () => {
     const W = 800;
     const H = 600;
@@ -507,7 +520,6 @@ export const CaptureStudio: React.FC<CaptureStudioProps> = ({
     const focal = 920;
 
     const projectPt = (x: number, y: number, z: number): [number, number] => {
-      // Rotate around X by tiltRad
       const yr = y * cosT - z * sinT;
       const zr = y * sinT + z * cosT;
       const denom = Math.max(260, focal - zr);
@@ -515,19 +527,17 @@ export const CaptureStudio: React.FC<CaptureStudioProps> = ({
       return [W / 2 + x * s, H * 0.52 - yr * s];
     };
 
-    // 8 cube vertices: bottom 0..3, top 4..7
     const pts: [number, number][] = [
-      projectPt(-halfW, -halfH, -halfD), // 0: back-left-bottom
-      projectPt(halfW, -halfH, -halfD),  // 1: back-right-bottom
-      projectPt(halfW, -halfH, halfD),   // 2: front-right-bottom
-      projectPt(-halfW, -halfH, halfD),  // 3: front-left-bottom
-      projectPt(-halfW, halfH, -halfD),  // 4: back-left-top
-      projectPt(halfW, halfH, -halfD),   // 5: back-right-top
-      projectPt(halfW, halfH, halfD),    // 6: front-right-top
-      projectPt(-halfW, halfH, halfD),   // 7: front-left-top
+      projectPt(-halfW, -halfH, -halfD),
+      projectPt(halfW, -halfH, -halfD),
+      projectPt(halfW, -halfH, halfD),
+      projectPt(-halfW, -halfH, halfD),
+      projectPt(-halfW, halfH, -halfD),
+      projectPt(halfW, halfH, -halfD),
+      projectPt(halfW, halfH, halfD),
+      projectPt(-halfW, halfH, halfD),
     ];
 
-    // Project 24-sector orbital base ring on bottom plane y = -halfH
     const ringSegments = Array.from({ length: TOTAL_SECTORS }).map((_, i) => {
       const a0 = (i / TOTAL_SECTORS) * Math.PI * 2;
       const a1 = ((i + 0.68) / TOTAL_SECTORS) * Math.PI * 2;
@@ -568,9 +578,7 @@ export const CaptureStudio: React.FC<CaptureStudioProps> = ({
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-        {/* Left/Center Camera & Interactive 3D Box Enclosure Viewport */}
         <div className="lg:col-span-7 bg-[#121417] rounded-2xl overflow-hidden border border-black/10">
-          {/* Box Aspect Toolbar */}
           <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 border-b border-white/10 bg-[#181B20]">
             <div className="flex items-center gap-1 bg-black/30 p-1 rounded-lg">
               {(Object.keys(BOX_RATIOS) as BoundingBoxAspect[]).map((key) => (
@@ -594,7 +602,6 @@ export const CaptureStudio: React.FC<CaptureStudioProps> = ({
             </div>
           </div>
 
-          {/* Live Viewfinder + Draggable 3D Wireframe Box */}
           <div
             ref={viewportBoxRef}
             className="relative aspect-[4/3] w-full bg-[#0C0E11] overflow-hidden flex items-center justify-center touch-none select-none"
@@ -634,7 +641,6 @@ export const CaptureStudio: React.FC<CaptureStudioProps> = ({
               </div>
             )}
 
-            {/* Top Viewfinder Guidance Banner (Matching Reference UI) */}
             {cameraActive && (
               <div className="absolute top-3 left-1/2 -translate-x-1/2 z-10 w-[min(92%,460px)] pointer-events-none text-center">
                 <div className="bg-black/55 rounded-xl px-4 py-2 text-white">
@@ -646,7 +652,6 @@ export const CaptureStudio: React.FC<CaptureStudioProps> = ({
               </div>
             )}
 
-            {/* 3D Perspective Bounding Box + Glowing Handles + Base Orbital Ring */}
             <svg
               viewBox="0 0 800 600"
               className="absolute inset-0 w-full h-full z-10"
@@ -659,7 +664,6 @@ export const CaptureStudio: React.FC<CaptureStudioProps> = ({
               </defs>
               <rect width="800" height="600" fill="url(#boxVignette)" className="pointer-events-none" />
 
-              {/* 24-Sector 360° Orbital Ring on the table plane */}
               <g className="pointer-events-none">
                 {box3d.ringSegments.map((seg, i) => (
                   <line
@@ -675,12 +679,11 @@ export const CaptureStudio: React.FC<CaptureStudioProps> = ({
                 ))}
               </g>
 
-              {/* 12 Edges of 3D Perspective Bounding Box */}
               <g className="pointer-events-none">
                 {[
-                  [0, 1], [1, 2], [2, 3], [3, 0], // bottom base
-                  [4, 5], [5, 6], [6, 7], [7, 4], // top cap
-                  [0, 4], [1, 5], [2, 6], [3, 7], // vertical pillars
+                  [0, 1], [1, 2], [2, 3], [3, 0],
+                  [4, 5], [5, 6], [6, 7], [7, 4],
+                  [0, 4], [1, 5], [2, 6], [3, 7],
                 ].map(([a, b], idx) => {
                   const isFront = a >= 2 && b >= 2;
                   return (
@@ -697,7 +700,6 @@ export const CaptureStudio: React.FC<CaptureStudioProps> = ({
                 })}
               </g>
 
-              {/* Draggable Glowing Corner Resize Handles */}
               {[2, 3, 6, 7].map((ptIdx) => {
                 const [hx, hy] = box3d.pts[ptIdx];
                 return (
@@ -722,7 +724,6 @@ export const CaptureStudio: React.FC<CaptureStudioProps> = ({
                 );
               })}
 
-              {/* Top Depth/Tilt Handle */}
               <g
                 onPointerDown={(e) => {
                   e.stopPropagation();
@@ -742,7 +743,6 @@ export const CaptureStudio: React.FC<CaptureStudioProps> = ({
               </g>
             </svg>
 
-            {/* Quick Start Capture CTA anchored inside bottom center of viewfinder */}
             {cameraActive && (
               <div className="absolute bottom-3.5 left-1/2 -translate-x-1/2 z-20">
                 {!isRecording ? (
@@ -768,7 +768,6 @@ export const CaptureStudio: React.FC<CaptureStudioProps> = ({
               </div>
             )}
 
-            {/* Video Extraction Progress Overlay */}
             {isExtractingVideo && (
               <div className="absolute inset-0 z-30 bg-black/75 flex flex-col items-center justify-center p-6 text-white">
                 <Loader2 className="w-8 h-8 animate-spin text-[#E04F26] mb-3" />
@@ -779,10 +778,8 @@ export const CaptureStudio: React.FC<CaptureStudioProps> = ({
             )}
           </div>
 
-          {/* Secondary Capture Controls Bar */}
           <div className="p-4 bg-[#181B20] border-t border-white/10 flex flex-wrap items-center justify-between gap-3">
             <div className="flex flex-wrap items-center gap-2">
-
               <button
                 type="button"
                 disabled={!cameraActive || isRecording || isExtractingVideo}
@@ -846,7 +843,6 @@ export const CaptureStudio: React.FC<CaptureStudioProps> = ({
           </div>
         </div>
 
-        {/* Right Column: Object Details, Angle Filmstrip & 3D Reconstruction */}
         <div className="lg:col-span-5 bg-white rounded-2xl border border-black/8 p-5 sm:p-6 space-y-5">
           <div>
             <h2 className="text-lg font-semibold text-[#111315]">
@@ -885,7 +881,6 @@ export const CaptureStudio: React.FC<CaptureStudioProps> = ({
             </div>
           </div>
 
-          {/* Captured Angles Filmstrip */}
           <div>
             <div className="flex items-center justify-between mb-2">
               <span className="text-xs font-medium text-[#3A3E44]">
@@ -902,7 +897,7 @@ export const CaptureStudio: React.FC<CaptureStudioProps> = ({
               <div className="border border-dashed border-black/15 rounded-xl p-6 text-center bg-[#FAFAF8]">
                 <Box className="w-6 h-6 text-[#9CA3AF] mx-auto mb-2" />
                 <p className="text-xs text-[#6B7078]">
-                  No angles captured yet. Press <strong>Start 360° Video Sweep</strong>, snap individual angles, or upload a 360° video.
+                  No angles captured yet. Press <strong>Start Capture</strong>, snap individual angles, or upload a 360° video.
                 </p>
               </div>
             ) : (
